@@ -908,6 +908,11 @@ class DSGQACoreAttention(MegatronModule):
             assert (
                 getattr(self, "cp_comm_type", "p2p") == "allgather"
             ), "DSA-GQA context parallelism currently supports cp_comm_type='allgather' only."
+            assert getattr(self.config, "attention_cp_layout", "zigzag") == "zigzag", (
+                "DSA-GQA context parallelism currently supports "
+                "attention_cp_layout='zigzag' only; "
+                f"got {self.config.attention_cp_layout!r}."
+            )
 
         raw_query, raw_key, raw_value = query, key, value
         squeezed = False
@@ -986,7 +991,11 @@ class DSGQACoreAttention(MegatronModule):
             global_seq_len = query.size(0) * cp_size
             segments = [(0, global_seq_len, global_seq_len)]
         total_valid_tokens = sum(valid_len for _, _, valid_len in segments)
-        loss_denom = max(total_valid_tokens, 1) * query.size(1)
+        loss_denom = (
+            1
+            if getattr(self.config, "calculate_per_token_loss", False)
+            else max(total_valid_tokens, 1) * query.size(1)
+        )
 
         def _gather_cp_kv(tensor: torch.Tensor, reorder_idx: torch.Tensor) -> torch.Tensor:
             return gather_from_sequence_parallel_region(tensor, group=cp_group).index_select(
@@ -1055,7 +1064,10 @@ class DSGQACoreAttention(MegatronModule):
             if cp_size > 1:
                 with torch.no_grad():
                     indexer_key = _gather_cp_kv(indexer_key, _kv_reorder_idx())
-            scaled_loss_coeff = (indexer_loss_coeff * cp_size) if total_valid_tokens > 0 else 0.0
+            # Each rank contributes a CP-partial sum over its local queries divided by the
+            # global denominator; schedules.py applies the CP scale factor to
+            # DSAIndexerLossAutoScaler to cancel DDP's dp_cp average.
+            scaled_loss_coeff = indexer_loss_coeff if total_valid_tokens > 0 else 0.0
             losses = [
                 dsa_dense_indexer_loss(
                     query=query[start // cp_size : end // cp_size].detach(),
@@ -1079,7 +1091,7 @@ class DSGQACoreAttention(MegatronModule):
                 raw_loss=indexer_loss / indexer_loss_coeff,
                 layer_number=self.layer_number,
                 num_layers=self.config.num_layers,
-                avg_group=cp_group if cp_size > 1 else None,
+                reduce_group=cp_group if cp_size > 1 else None,
             )
             return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
@@ -1131,7 +1143,10 @@ class DSGQACoreAttention(MegatronModule):
                 "for indexer training."
             )
         indexer_loss_coeff = configured_indexer_loss_coeff
-        scaled_loss_coeff = (indexer_loss_coeff * cp_size) if total_valid_tokens > 0 else 0.0
+        # Each rank contributes a CP-partial sum over its local queries divided by the
+        # global denominator; schedules.py applies the CP scale factor to
+        # DSAIndexerLossAutoScaler to cancel DDP's dp_cp average.
+        scaled_loss_coeff = indexer_loss_coeff if total_valid_tokens > 0 else 0.0
         sparse_loss_coeff = scaled_loss_coeff if sparse_indexer_loss else 0.0
 
         outputs, losses = [], []
@@ -1182,7 +1197,7 @@ class DSGQACoreAttention(MegatronModule):
             raw_loss=indexer_loss / indexer_loss_coeff,
             layer_number=self.layer_number,
             num_layers=self.config.num_layers,
-            avg_group=cp_group if cp_size > 1 else None,
+            reduce_group=cp_group if cp_size > 1 else None,
         )
         return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
